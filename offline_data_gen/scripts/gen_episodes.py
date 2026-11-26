@@ -12,7 +12,7 @@ from offline_data_gen.util import clean_dirs
 # trajectory generation parameters
 START_WAYPOINT = np.zeros((2))
 VELOCITY_BIAS = 1.5
-SAMPLE_TIME = 0.01
+SAMPLE_TIME = 0.1
 MIN_NEXT_DIST = 1.0
 MAX_NEXT_DIST = 2.0
 MIN_DURATION = 3.0
@@ -21,7 +21,7 @@ TOTAL_TIME = 5.0  # 5.0  # 10.0  # originally 20.0
 
 # episode generation parameters
 NUM_TRAJECTORIES = 10  # 5  # 10
-NUM_EPS_PER_TRAJECTORY = 2
+NUM_EPS_PER_TRAJECTORY = 5
 START_POS_VAR = 1.0
 START_ANG_VAR = np.pi / 4
 

@@ -17,6 +17,7 @@ import tqdm
 import yaml
 import csv
 import shutil
+from datetime import datetime
 
 from typing import Callable
 from argparse import ArgumentParser
@@ -37,7 +38,7 @@ from offline_data_gen.training_data import TrainingInstance
 from offline_training.paths import DMOL_RESULTS
 from offline_training.results_setup import get_run_dir
 
-CBF_K1 = 1.5
+CBF_K1 = 1.0
 CBF_K2 = 1.0
 
 NUM_HIDDEN_1 = 60
@@ -47,17 +48,17 @@ NUM_EPOCHS = 100
 BATCH_SIZE = 32
 LR = 1e-3
 
-METRIC = MetricOption.EULER
-RETR_METHOD = ExpMapMethod.APPROX_O2
-LOG_MAP_METHOD = LogMapMethod.APPROX_O2
-LOG_MAP_COVAR_METHOD = LogMapCovarMethod.APPROX_O2
-DIST_METHOD = DistanceMethod.APPROX_O2
-GEOD_PARL_TRANSP_METHOD = GeodParlTranspMethod.APPROX_O2
+METRIC = MetricOption.EUCLID
+RETR_METHOD = ExpMapMethod.APPROX_O3
+LOG_MAP_METHOD = LogMapMethod.APPROX_O3
+LOG_MAP_COVAR_METHOD = LogMapCovarMethod.APPROX_O3
+DIST_METHOD = DistanceMethod.APPROX_O3
+GEOD_PARL_TRANSP_METHOD = GeodParlTranspMethod.APPROX_O3
 
-OPTIM_TOL = 1e-2
+OPTIM_TOL = 1e-3
 OPTIM_MAX_ITERS = 500
 
-OPTIM_PENALTY_START = 0.1
+OPTIM_PENALTY_START = 0.25
 OPTIM_PENALTY_GROWTH = 1.1
 OPTIM_INEQ_MULT_START = 0.0
 OPTIM_INEQ_MULTS_MIN = -torch.inf
@@ -66,18 +67,18 @@ OPTIM_EQ_MULT_START = 0.0
 OPTIM_EQ_MULTS_MIN = -torch.inf
 OPTIM_EQ_MULTS_MAX = torch.inf
 OPTIM_SUBSOLVER_TOL_START = 1e-1
-OPTIM_SUBSOLVER_TOL_MIN = 1e-2
-OPTIM_SUBSOLVER_TOL_DECAY = 0.9
-OPTIM_SUBSOLVER_MAX_ITERS = 200
+OPTIM_SUBSOLVER_TOL_MIN = 1e-3
+OPTIM_SUBSOLVER_TOL_DECAY = 0.5
+OPTIM_SUBSOLVER_MAX_ITERS = 500
 OPTIM_RATIO = 0.8
 
-OPTIM_RTR_RADIUS_MAX = 0.5
+OPTIM_RTR_RADIUS_MAX = 0.2
 OPTIM_RTR_RADIUS_START = 0.1
 OPTIM_RTR_QUALITY_STEP_THRESH = 0.15
 OPTIM_RTR_DEFAULT_RETR_DAMP = 0.9
 
 RNG_SEED = 42
-CHKPT_INTERVAL = 10
+CHKPT_INTERVAL = 1
 
 
 def batch_loop_dmol[U: Manifold](
@@ -190,8 +191,24 @@ def batch_loop_dmol[U: Manifold](
 
 def main():
     parser = ArgumentParser()
+    parser.add_argument(
+        "--metric",
+        type=str,
+        default=MetricOption.EUCLID.name,
+        help="metric to train under",
+        choices=[option.name for option in list(MetricOption)],
+    )
+    parser.add_argument(
+        "--rng",
+        type=int,
+        default=RNG_SEED,
+        help="seed to initialize model",
+    )
     parser.add_argument("--resume", type=str, default=None, help="Resume failed run")
     args = parser.parse_args()
+
+    chosen_metric = MetricOption[args.metric]
+    chosen_rng_seed = args.rng
 
     curr_config = {
         "cbf_k1": CBF_K1,
@@ -201,8 +218,8 @@ def main():
         "epochs": NUM_EPOCHS,
         "batch_size": BATCH_SIZE,
         "lr": LR,
-        "rng_seed": RNG_SEED,
-        "metric": METRIC.name,
+        "rng_seed": chosen_rng_seed,
+        "metric": chosen_metric.name,
         "methods": {
             "retr_method": RETR_METHOD.name,
             "log_map_method": LOG_MAP_METHOD.name,
@@ -253,6 +270,7 @@ def main():
     if is_new_run_dir:
         with open(config_path, "w") as file:
             yaml.safe_dump(curr_config, file)
+        config = curr_config
 
         start_epoch = 0
         best_unsafe = torch.inf
@@ -267,21 +285,29 @@ def main():
                     "valid_unsafe_loss",
                     "valid_safe_loss",
                     "lr",
+                    "train_time",
+                    "valid_time",
                 ]
             )
-        torch.manual_seed(RNG_SEED)
-        uni_cntrllr = Controller()
+        torch.manual_seed(config["rng_seed"])
+        uni_cntrllr = Controller(
+            num_hidden_1=config["num_hidden_1"],
+            num_hidden_2=config["num_hidden_2"],
+        )
     else:
         with open(config_path, "r") as file:
             saved_config = yaml.safe_load(file)
-        if saved_config != curr_config:
-            raise ValueError("configuration from previous run differs")
+        # if saved_config != curr_config:
+        #     raise ValueError("configuration from previous run differs")
+        config = saved_config
 
         latest = torch.load(latest_path)
         start_epoch = latest["epoch"] + 1
-        best_unsafe = latest["best_unsafe"]
-
-        uni_cntrllr = Controller()
+        best_unsafe = latest["best_unsafe"]     
+        uni_cntrllr = Controller(
+            num_hidden_1=config["num_hidden_1"],
+            num_hidden_2=config["num_hidden_2"],
+        )
         uni_cntrllr.load_state_dict(latest["model"])
         torch.random.set_rng_state(latest["rng"])
 
@@ -290,22 +316,23 @@ def main():
     valid_data = DynUnicycleDataset(TrainingInstance.load(VALID_INSTANCE_PATH))
     train_loader, valid_loader = DataLoader(
         train_data,
-        batch_size=BATCH_SIZE,
+        batch_size=config["batch_size"],
     ), DataLoader(
         valid_data,
-        batch_size=BATCH_SIZE,
+        batch_size=config["batch_size"],
     )
 
     # setup the training
     loss_fn = nn.MSELoss()
-    optimizer = torch.optim.Adam(params=uni_cntrllr.parameters(), lr=LR)
+    optimizer = torch.optim.Adam(params=uni_cntrllr.parameters(), lr=config["lr"])
 
     U = Manifold[2]  # the input space
-    metric = MetricLambdaField[U](METRIC)  # type: ignore
+    metric = MetricLambdaField[U](MetricOption[config["metric"]])  # type: ignore
 
     # run the training
-    pbar = tqdm.tqdm(range(start_epoch, NUM_EPOCHS), desc="Training")
+    pbar = tqdm.tqdm(range(start_epoch, config["epochs"]), desc="Training")
     for epoch in pbar:
+        train_start = datetime.now()
         train_unsafe_loss, train_safe_loss = batch_loop_dmol(
             train_loader,
             uni_cntrllr,
@@ -314,6 +341,9 @@ def main():
             metric,
             perform_train=True,
         )
+        train_end = datetime.now()
+
+        valid_start = datetime.now()
         valid_unsafe_loss, valid_safe_loss = batch_loop_dmol(
             valid_loader,
             uni_cntrllr,
@@ -322,6 +352,8 @@ def main():
             metric,
             perform_train=False,
         )
+        valid_end = datetime.now()
+
         with open(history_path, "a") as file:
             writer = csv.writer(file)
             writer.writerow(
@@ -331,7 +363,9 @@ def main():
                     train_safe_loss,
                     valid_unsafe_loss,
                     valid_safe_loss,
-                    LR,
+                    config["lr"],
+                    train_end - train_start,
+                    valid_end - valid_start,
                 ]
             )
 

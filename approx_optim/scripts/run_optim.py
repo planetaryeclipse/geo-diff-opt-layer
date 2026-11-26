@@ -8,28 +8,32 @@ import rootutils
 import torch
 import numpy as np
 
+import csv
 
-from external.dmol.src.dmol.diff_mfld.connection.methods.geod_log_diff import (
+
+from dmol.diff_mfld.connection.methods.geod_log_diff import (
     LogMapCovarMethod,
 )
-from external.dmol.src.dmol.diff_mfld.connection.methods.methods import (
+from dmol.diff_mfld.connection.methods.methods import (
     Distance,
     DistanceMethod,
     ExpMapMethod,
     LogMapMethod,
 )
-from external.dmol.src.dmol.diff_mfld.field.riem_fields import RiemSqrDist
-from external.dmol.src.dmol.diff_mfld.field.util import coord_repr
-from external.dmol.src.dmol.diff_mfld.mfld import Manifold
-from external.dmol.src.dmol.diff_mfld.riemann import MetricLambdaField
-from external.dmol.src.dmol.optim.constr.ralm import ralm
-from external.dmol.src.dmol.optim.methods import ConstrOptimFn, Retraction
-from external.dmol.src.dmol.optim.unconstr.rgd import rgd
-from external.dmol.src.dmol.optim.unconstr.rtr import rtr
+from dmol.diff_mfld.field.riem_fields import RiemSqrDist
+from dmol.diff_mfld.field.util import coord_repr
+from dmol.diff_mfld.mfld import Manifold
+from dmol.diff_mfld.riemann import MetricLambdaField
+from dmol.optim.constr.ralm import ralm
+from dmol.optim.methods import ConstrOptimFn, Retraction
+from dmol.optim.unconstr.rgd import rgd
+from dmol.optim.unconstr.rtr import rtr
+
+from approx_optim.scaled_metric import get_scaled_metric
 
 # solver args
 TOL = 1e-3
-MAX_ITERS = 200
+MAX_ITERS = 500
 METHODS_APPROX_O1 = (
     ExpMapMethod.APPROX_O1,
     DistanceMethod.APPROX_O1,
@@ -56,13 +60,19 @@ METHODS_APPROX_O4 = (
 )
 
 # problem setup
-COORD_SCALING_FACTORS = [0.25, 0.5, 0.75, 1.0, 1.25, 1.50]
-COST_SCALING_FACTOR = 0.02
-CONSTR_SCALING_FACTOR = 0.02
-COST_CENTER = np.array([-5.0, -1.0, 3.0])
-CONSTR_CENTER = np.array([-2.0, 3.0, 1.0])
-CONSTR_RADIUS = 3.0
-START_POS_MEAN = np.array([2.0, -5.0, -8.0])
+COORD_SCALING_FACTORS = [
+    1.0,  # start with more important data
+    0.75,
+    1.25,
+    0.5,
+    1.5,
+]  # [0.25, 0.5, 0.75, 1.0, 1.25, 1.50]
+COST_SCALING_FACTOR = 0.1  # 0.02  # need to be small to prevent numerical blowup but also can't be too small so they're ineffective
+CONSTR_SCALING_FACTOR = 0.1  # 0.02
+COST_CENTER = np.array([-5.0, -1.0, 3.0]) / 2
+CONSTR_CENTER = np.array([-2.0, 3.0, 1.0]) / 2
+CONSTR_RADIUS = 1.0
+START_POS_MEAN = np.array([2.0, -5.0, -8.0]) / 2
 START_POS_COVAR = 2.0**2 * np.eye(3)
 NUM_STARTS = 20
 RNG_SEED = 42
@@ -82,7 +92,8 @@ SUBSOLVER_RTR = (
         # "default_retr_damp": 0.9,
     },
 )
-PENALTY_START = 0.1
+RTR_PENALTY_START = 0.1
+RGD_PENALTY_START = 0.1
 PENALTY_GROWTH = 1.1
 INEQ_MULT_START = 0.0
 INEQ_MULTS_MIN = -torch.inf
@@ -93,27 +104,13 @@ EQ_MULTS_MAX = torch.inf
 SUBSOLVER_TOL_START = 1e-1
 SUBSOLVER_TOL_MIN = 1e-3
 SUBSOLVER_TOL_DECAY = 0.9
-SUBSOLVER_MAX_ITERS = 200
+SUBSOLVER_MAX_ITERS = 500
 RATIO = 0.8
 
 
-@dataclass
-class OptimResult:
-    success: bool
-    num_iters: int
-    f_hist: torch.Tensor
-    ineqs_hist: torch.Tensor
-    eqs_hist: torch.Tensor
-    p_hist: torch.Tensor
-
-
-@dataclass
-class TestResult:
-    start_pos_scaled: np.ndarray
-    solver_results: list[OptimResult]
-
-
 def run_test(
+    results_dir_path: Path,
+    result_file: str,
     coord_scaling: float,
     cost_scaling: float,
     constr_scaling: float,
@@ -132,21 +129,10 @@ def run_test(
     solver_args: dict,
     tol: float,
     max_iters: int,
-) -> TestResult:
-    M = Manifold[3]
+):
+    M = Manifold[3]  # nonlinear coordinate space
 
-    # define the geometry of the scaled coordinates via the pullback by a linear map
-    alpha = 1.0 / coord_scaling
-    scaled_metric = MetricLambdaField[M](
-        lambda x, y, z: alpha**2
-        * coord_repr(
-            [
-                [1 + 2 * (alpha * x) ** 2, (alpha * x) * (alpha * y), (alpha * x) * (alpha * z)],  # type: ignore
-                [(alpha * y) * (alpha * x), 1 + 2 * (alpha * y) ** 2, (alpha * y) * (alpha * z)],  # type: ignore
-                [(alpha * z) * (alpha * x), (alpha * z) * (alpha * y), 1 + 2 * (alpha * z) ** 2],  # type: ignore
-            ]
-        )
-    )
+    scaled_metric = get_scaled_metric(coord_scaling, M)
     scaled_conn = scaled_metric.levi_civita()
 
     # define the optimization problem
@@ -154,7 +140,7 @@ def run_test(
         cost_scaling
         * 0.5
         * RiemSqrDist[M](
-            cost_scaling * torch.from_numpy(cost_center),
+            coord_scaling * torch.from_numpy(cost_center),
             scaled_metric,
             log_method,
             log_covar_method,
@@ -183,11 +169,10 @@ def run_test(
     )
 
     # run solver for each starting position
-    solver_results = []
     for i in range(num_starts):
+        print(f"\tRunning with start position {i}...")
+
         p0 = start_pos_scaled[i, :]
-        print(f"p0: {p0}")
-        print(f"initial metric: {scaled_metric(torch.from_numpy(p0)).components}")
         result = solver_method(
             f,
             [g],
@@ -205,30 +190,53 @@ def run_test(
         )
 
         if not result.success:
-            print("failed!")
+            print("Manifold optimization failed -> logging result")
 
-        exit()
+        # log the results
+        run_log_path = results_dir_path / result_file.format(i=i)
+        with open(run_log_path, "w") as file:
+            # write the metadata section
+            file.write("---\n")
+            yaml.dump(
+                {
+                    "coord_scaling": coord_scaling,
+                    "cost_center": str(cost_center),
+                    "constr_center": str(constr_center),
+                    "constr_radius": str(constr_radius),
+                    "p_initial": str(p0),
+                    "num_iters": result.num_iters,
+                    "success": result.success,
+                },
+                file,
+            )
+            file.write("---\n")
 
-        # creates a serialiable optimization result
-        optim_result = OptimResult(
-            result.success,
-            result.num_iters,
-            result.f_hist,  # type: ignore
-            result.ineqs_hist,  # type: ignore
-            result.eqs_hist,  # type: ignore
-            result.p_hist,  # type: ignore
-        )
-        solver_results.append(optim_result)
+            # add histories
+            writer = csv.writer(file)
+            writer.writerow(
+                [
+                    "p",
+                    "f_val",
+                    "g_val",  # only one inequality
+                    "g_mult",
+                ]
+            )
 
-    result = TestResult(
-        start_pos_scaled,
-        solver_results,
-    )
-    return result
+            print("num_iters: ", result.num_iters)
+            print("p_hist shape: ", result.p_hist.shape)
+
+            for j in range(result.num_iters):
+                writer.writerow(
+                    [
+                        str(result.p_hist[:, j].numpy()),
+                        str(result.f_hist[j].numpy()),
+                        str(result.ineqs_hist[0, j].numpy()),  # only one inequality
+                        str(result.ineq_mults[0].numpy()),
+                    ]
+                )
 
 
 def run_all_tests(run_dir: Path):
-
     # generates combinations of methods and scalings along with file names
     configs = []
     for coord_scale in COORD_SCALING_FACTORS:
@@ -240,24 +248,28 @@ def run_all_tests(run_dir: Path):
                     METHODS_APPROX_O1,
                     SUBSOLVER_RGD,
                     coord_scale,
+                    RGD_PENALTY_START,
                 ),
                 (
                     f"approx_o2_rgd_{coord_scale}",
                     METHODS_APPROX_O2,
                     SUBSOLVER_RGD,
                     coord_scale,
+                    RGD_PENALTY_START,
                 ),
                 (
                     f"approx_o3_rgd_{coord_scale}",
                     METHODS_APPROX_O3,
                     SUBSOLVER_RGD,
                     coord_scale,
+                    RGD_PENALTY_START,
                 ),
                 (
                     f"approx_o4_rgd_{coord_scale}",
                     METHODS_APPROX_O4,
                     SUBSOLVER_RGD,
                     coord_scale,
+                    RGD_PENALTY_START,
                 ),
                 # rtr
                 (
@@ -265,36 +277,46 @@ def run_all_tests(run_dir: Path):
                     METHODS_APPROX_O1,
                     SUBSOLVER_RTR,
                     coord_scale,
+                    RTR_PENALTY_START,
                 ),
                 (
                     f"approx_o2_rtr_{coord_scale}",
                     METHODS_APPROX_O2,
                     SUBSOLVER_RTR,
                     coord_scale,
+                    RTR_PENALTY_START,
                 ),
                 (
                     f"approx_o3_rtr_{coord_scale}",
                     METHODS_APPROX_O3,
                     SUBSOLVER_RTR,
                     coord_scale,
+                    RTR_PENALTY_START,
                 ),
                 (
                     f"approx_o4_rtr_{coord_scale}",
                     METHODS_APPROX_O4,
                     SUBSOLVER_RTR,
                     coord_scale,
+                    RTR_PENALTY_START,
                 ),
             ]
         )
 
-    converter = cattrs.Converter()
-    for file_name, methods, subsolver, coord_scaling in configs:
+    for i, (
+        file_name,
+        methods,
+        subsolver,
+        coord_scaling,
+        penalty_start,
+    ) in enumerate(configs):
+
+        print(f"Running tests for configuration {i} with file {file_name}...")
+
         retr, dist, log_method, log_covar_method = methods
         subsolver_method, subsolver_args = subsolver
 
-        print(f"Running {file_name}...")
-
-        # save the configuration under test
+        # save the explicit optimization independent configuration to a file
         config_subsolver_args = {}
         for key, value in subsolver_args.items():
             config_subsolver_args[key] = str(value)
@@ -317,7 +339,7 @@ def run_all_tests(run_dir: Path):
                 # additional args
                 "subsolver_method": subsolver_method.__name__,
                 "subsolver_args": config_subsolver_args,
-                "penalty_start": PENALTY_START,
+                "penalty_start": penalty_start,
                 "penalty_growth": PENALTY_GROWTH,
                 "ineq_mult_start": INEQ_MULT_START,
                 "ineq_mults_min": INEQ_MULTS_MIN,
@@ -335,8 +357,10 @@ def run_all_tests(run_dir: Path):
         with open(run_dir / f"{file_name}_config.yaml", "w") as file:
             yaml.safe_dump(config, file)
 
-        # run the test and save the result
-        result = run_test(
+        # run the test and save optimization specific information
+        run_test(
+            run_dir,
+            f"{file_name}_run_{{i}}.csv",
             coord_scaling,
             COST_SCALING_FACTOR,
             CONSTR_SCALING_FACTOR,
@@ -355,7 +379,7 @@ def run_all_tests(run_dir: Path):
             {
                 "subsolver_method": subsolver_method,
                 "subsolver_args": subsolver_args,
-                "penalty_start": PENALTY_START,
+                "penalty_start": penalty_start,
                 "penalty_growth": PENALTY_GROWTH,
                 "ineq_mult_start": INEQ_MULT_START,
                 "ineq_mults_min": INEQ_MULTS_MIN,
@@ -372,15 +396,17 @@ def run_all_tests(run_dir: Path):
             TOL,
             MAX_ITERS,
         )
-        torch.save(converter.unstructure(result), run_dir / f"{file_name}.pt")
 
 
 if __name__ == "__main__":
+    # gets the root directory that all
     root_dir = rootutils.setup_root(search_from=__file__, indicator=".project-root")
     results_dir = root_dir / "approx_optim/results"
 
+    # creates the separate directory to store the test results generated during this run
     timestamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
     run_dir = results_dir / f"run_{timestamp}"
     run_dir.mkdir()
 
+    # run all tests and output their results to file
     run_all_tests(run_dir)

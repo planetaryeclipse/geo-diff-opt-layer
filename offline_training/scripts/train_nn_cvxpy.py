@@ -6,6 +6,7 @@ import shutil
 from typing import Callable
 from argparse import ArgumentParser
 from pathlib import Path
+from datetime import datetime
 
 import torch
 import torch.nn as nn
@@ -22,7 +23,7 @@ from offline_data_gen.training_data import TrainingInstance
 from offline_training.paths import CVXPY_RESULTS
 from offline_training.results_setup import get_run_dir
 
-CBF_K1 = 1.5
+CBF_K1 = 1.0
 CBF_K2 = 1.0
 
 NUM_HIDDEN_1 = 60
@@ -33,7 +34,7 @@ BATCH_SIZE = 32
 LR = 1e-3
 
 RNG_SEED = 42
-CHKPT_INTERVAL = 10
+CHKPT_INTERVAL = 1
 
 
 def batch_loop_cvxpy(
@@ -43,6 +44,7 @@ def batch_loop_cvxpy(
     optimizer: torch.optim.Optimizer,
     constr_layer: cvxpylayer.CvxpyLayer,
     perform_train: bool,
+    config: dict[str, object],
 ) -> tuple[float, float]:
     if perform_train:
         model.train()
@@ -71,8 +73,8 @@ def batch_loop_cvxpy(
             batch_data["zones"]["radius"],
             batch_data["zones"]["radius_vel"],
             batch_data["zones"]["radius_accel"],
-            CBF_K1,
-            CBF_K2,
+            config["cbf_k1"],
+            config["cbf_k2"],
         )
 
         (u_safe,) = constr_layer(batched_cbf_a, batched_cbf_b, u_unsafe)
@@ -97,8 +99,16 @@ def batch_loop_cvxpy(
 
 def main():
     parser = ArgumentParser()
+    parser.add_argument(
+        "--rng",
+        type=int,
+        default=RNG_SEED,
+        help="seed to initialize model",
+    )
     parser.add_argument("--resume", type=str, default=None, help="Resume failed run")
     args = parser.parse_args()
+
+    chosen_rng_seed = args.rng
 
     curr_config = {
         "cbf_k1": CBF_K1,
@@ -107,7 +117,7 @@ def main():
         "num_hidden_2": NUM_HIDDEN_2,
         "epochs": NUM_EPOCHS,
         "batch_size": BATCH_SIZE,
-        "rng_seed": RNG_SEED,
+        "rng_seed": chosen_rng_seed,
         "lr": LR,
     }
 
@@ -129,6 +139,7 @@ def main():
     if is_new_run_dir:
         with open(config_path, "w") as file:
             yaml.safe_dump(curr_config, file)
+        config = curr_config
 
         start_epoch = 0
         best_unsafe = torch.inf
@@ -143,21 +154,30 @@ def main():
                     "valid_unsafe_loss",
                     "valid_safe_loss",
                     "lr",
+                    "train_time",
+                    "valid_time",
                 ]
             )
-        torch.manual_seed(RNG_SEED)
-        uni_cntrllr = Controller()
+        torch.manual_seed(config["rng_seed"])
+        uni_cntrllr = Controller(
+            num_hidden_1=config["num_hidden_1"],
+            num_hidden_2=config["num_hidden_2"],
+        )
     else:
         with open(config_path, "r") as file:
             saved_config = yaml.safe_load(file)
         if saved_config != curr_config:
             raise ValueError("configuration from previous run differs")
+        config = saved_config
 
         latest = torch.load(latest_path)
         start_epoch = latest["epoch"] + 1
         best_unsafe = latest["best_unsafe"]
 
-        uni_cntrllr = Controller()
+        uni_cntrllr = Controller(
+            num_hidden_1=config["num_hidden_1"],
+            num_hidden_2=config["num_hidden_2"],
+        )
         uni_cntrllr.load_state_dict(latest["model"])
         torch.random.set_rng_state(latest["rng"])
 
@@ -166,10 +186,10 @@ def main():
     valid_data = DynUnicycleDataset(TrainingInstance.load(VALID_INSTANCE_PATH))
     train_loader, valid_loader = DataLoader(
         train_data,
-        batch_size=BATCH_SIZE,
+        batch_size=config["batch_size"],
     ), DataLoader(
         valid_data,
-        batch_size=BATCH_SIZE,
+        batch_size=config["batch_size"],
     )
 
     # setup the cvxpy optimization problem
@@ -190,11 +210,12 @@ def main():
 
     # setup the training
     loss_fn = nn.MSELoss()
-    optimizer = torch.optim.Adam(params=uni_cntrllr.parameters(), lr=LR)
+    optimizer = torch.optim.Adam(params=uni_cntrllr.parameters(), lr=config["lr"])
 
     # run the training
-    pbar = tqdm.tqdm(range(start_epoch, NUM_EPOCHS), desc="Training")
+    pbar = tqdm.tqdm(range(start_epoch, config["epochs"]), desc="Training")
     for epoch in pbar:
+        train_start = datetime.now()
         train_unsafe_loss, train_safe_loss = batch_loop_cvxpy(
             train_loader,
             uni_cntrllr,
@@ -202,7 +223,11 @@ def main():
             optimizer,
             cbf_layer,
             perform_train=True,
+            config=config,
         )
+        train_end = datetime.now()
+
+        valid_start = datetime.now()
         valid_unsafe_loss, valid_safe_loss = batch_loop_cvxpy(
             valid_loader,
             uni_cntrllr,
@@ -210,7 +235,10 @@ def main():
             optimizer,
             cbf_layer,
             perform_train=False,
+            config=config,
         )
+        valid_end = datetime.now()
+
         with open(history_path, "a") as file:
             writer = csv.writer(file)
             writer.writerow(
@@ -220,7 +248,9 @@ def main():
                     train_safe_loss,
                     valid_unsafe_loss,
                     valid_safe_loss,
-                    LR,
+                    config["lr"],
+                    train_end - train_start,
+                    valid_end - valid_start,
                 ]
             )
 
