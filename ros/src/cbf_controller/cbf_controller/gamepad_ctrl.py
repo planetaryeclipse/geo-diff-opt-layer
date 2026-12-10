@@ -120,7 +120,7 @@ class GamepadControllerNode(Node):
         )
 
         cmd_msg = DynUnicycleCmd()
-        cmd_msg.forward_accel = float(u_safe[0])
+        cmd_msg.lin_accel = float(u_safe[0])
         cmd_msg.ang_accel = float(u_safe[1])
         self.robot_du_cmd_publisher.publish(cmd_msg)
 

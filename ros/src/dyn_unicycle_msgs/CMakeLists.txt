@@ -24,6 +24,7 @@ endif()
 rosidl_generate_interfaces(${PROJECT_NAME}
   "msg/DynUnicycleCmd.msg"
   "msg/DynUnicycleState.msg"
+  "msg/DynObstacleState.msg"
 )
 
 ament_package()

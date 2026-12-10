@@ -1,2 +1,2 @@
-float64 forward_accel
+float64 lin_accel
 float64 ang_accel

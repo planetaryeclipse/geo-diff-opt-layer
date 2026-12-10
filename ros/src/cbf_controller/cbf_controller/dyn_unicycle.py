@@ -12,41 +12,42 @@ ROBOT_NUM = 1
 
 SIM_POSE_TOPIC = "/vrpn_mocap/dji_robot_{robot_num}/pose"
 SIM_CMD_VEL_TOPIC = "/robot{robot_num}/cmd_vel"
-ROBOT_DU_CMD_TOPIC = "/robot{robot_num}/du_accel_cmd"
-ROBOT_DU_STATE_TOPIC = "/robot{robot_num}/du_state"
 
-ACCEl_CMD_TIMEOUT = 0.5
+ROBOT_DU_CMD_TOPIC = "/du_accel_cmd"
+ROBOT_DU_STATE_TOPIC = "/du_state"
+
+ACCEL_CMD_TIMEOUT = 0.5
 ACCEL_UPDATE_HZ = 30.0
 
 
 class DynUnicycleNode(Node):
     def __init__(self):
         super().__init__("dynamic_unicycle")
-        self.config = None
-        self.vels = np.zeros((2,))
-        self.inputs = np.zeros((2,))
+
+        self.declare_parameter("robot_num", ROBOT_NUM)
+        self.robot_num = self.get_parameter("robot_num").value
 
         qos_profile = QoSProfile(reliability=ReliabilityPolicy.BEST_EFFORT, depth=1)
         self.sim_pose_subscription = self.create_subscription(
             PoseStamped,
-            SIM_POSE_TOPIC.format(robot_num=ROBOT_NUM),
+            SIM_POSE_TOPIC.format(robot_num=self.robot_num),
             self.sim_pose_callback,
             qos_profile,
         )
         self.sim_vel_cmd_publisher = self.create_publisher(
             Twist,
-            SIM_CMD_VEL_TOPIC.format(robot_num=ROBOT_NUM),
+            SIM_CMD_VEL_TOPIC.format(robot_num=self.robot_num),
             qos_profile,
         )
 
         self.robot_du_cmd_subscription = self.create_subscription(
             DynUnicycleCmd,
-            ROBOT_DU_CMD_TOPIC.format(robot_num=ROBOT_NUM),
+            ROBOT_DU_CMD_TOPIC,
             self.robot_du_cmd_callback,
             qos_profile,
         )
         self.robot_du_cmd_timeout = self.create_timer(
-            ACCEl_CMD_TIMEOUT,
+            ACCEL_CMD_TIMEOUT,
             self.robot_du_cmd_timeout_callback,
         )
 
@@ -56,7 +57,7 @@ class DynUnicycleNode(Node):
         )
         self.robot_du_state_publisher = self.create_publisher(
             DynUnicycleState,
-            ROBOT_DU_STATE_TOPIC.format(robot_num=ROBOT_NUM),
+            ROBOT_DU_STATE_TOPIC,
             qos_profile,
         )
 
@@ -64,6 +65,10 @@ class DynUnicycleNode(Node):
             1.0 / ACCEL_UPDATE_HZ,
             self.sim_vel_cmd_timer_callback,
         )
+
+        self.config = None
+        self.vels = np.zeros((2,))
+        self.inputs = np.zeros((2,))
 
     def sim_vel_cmd_timer_callback(self):
         self.vels += self.inputs * (1 / ACCEL_UPDATE_HZ)
@@ -95,7 +100,7 @@ class DynUnicycleNode(Node):
 
     def robot_du_cmd_callback(self, msg: DynUnicycleCmd):
         self.robot_du_cmd_timeout.reset()
-        self.inputs = np.array([msg.forward_accel, msg.ang_accel])
+        self.inputs = np.array([msg.lin_accel, msg.ang_accel])
 
     def robot_du_cmd_timeout_callback(self):
         self.vels = np.zeros((2,))

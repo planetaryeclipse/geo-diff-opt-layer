@@ -31,6 +31,10 @@ setup(
             "robot_state_node = cbf_controller.robot_state:main",
             "gamepad_cntrl_node = cbf_controller.gamepad_ctrl:main",
             "dyn_unicycle_node = cbf_controller.dyn_unicycle:main",
+            "dyn_obstacle_node = cbf_controller.dyn_obstacle:main",
+            "du_controller_node = cbf_controller.du_controller:main",
+            "du_safety_filter_node = cbf_controller.du_safety_filter:main",
+            "scratch_node = cbf_controller.scratchnode:main",
         ],
     },
 )
